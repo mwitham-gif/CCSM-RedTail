@@ -119,10 +119,15 @@ gtag('config', 'G-S3BPY8ZED8', {
 
     var filterButton = target.closest('#filters .filter-btn[data-category]');
     if (filterButton) {
-      gtag('event', 'filter_select', {
-        filter_name: cleanText(filterButton.querySelector('span:first-child')),
-        filter_group: 'category'
-      });
+      // app.js stamps the English label on each tile so the same filter is
+      // one row in reports in both languages; the visible label is the fallback.
+      var filterName = filterButton.getAttribute('data-filter-label') || cleanText(filterButton.querySelector('.tile-label'));
+      if (filterName) {
+        gtag('event', 'filter_select', {
+          filter_name: filterName,
+          filter_group: 'category'
+        });
+      }
     }
   }, true);
 
