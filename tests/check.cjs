@@ -83,6 +83,13 @@ function staticChecks() {
   check('website links are limited to http and https', /function normalizeWebsiteUrl[\s\S]*?\^https\?:\\\/\\\//.test(app));
   check('analytics reports to the Red Tail property only',
     html.includes('gtag/js?id=G-S3BPY8ZED8') && /gtag\('config', 'G-S3BPY8ZED8'/.test(read('analytics.js')) && !/G-FT2K5G6SYR/.test(html + read('analytics.js')));
+  // A filter tap must record the English label: the first span of a tile
+  // is the icon (an inline SVG with no text), so reading it sent an empty
+  // filter_name that landed in GA4 as (not set).
+  check('filter tiles stamp the English label for analytics',
+    app.includes('data-filter-label="${escapeAttr(CAT_LABELS.en[cat] || cat)}"'));
+  check('filter_select reads the English label, never the tile icon',
+    read('analytics.js').includes("getAttribute('data-filter-label')") && !read('analytics.js').includes("querySelector('span:first-child')"));
   check('report emails go to help@communitycorp.org', /const REPORT_EMAIL = 'help@communitycorp\.org';/.test(app));
 }
 
@@ -348,6 +355,26 @@ async function browserChecks() {
     check('a link with no name is not reported', unnamedClicksAfter === unnamedClicksBefore,
       JSON.stringify({ before: unnamedClicksBefore, after: unnamedClicksAfter }));
     check('no errors (real listings)', problems.length === 0, problems.join(' | '));
+    await context.close();
+  }
+
+  // Filter taps: the name is recorded in English in both languages, and
+  // never empty — a blank filter_name lands in GA4 as (not set).
+  console.log('Browser checks: filter taps');
+  {
+    const { context, page, problems } = await openWith('data/resources-bilingual-2026-10.csv');
+    await page.click('#filters [data-category="Food"]');
+    await page.click('#btn-es');
+    await page.click('#filters [data-category="Medical"]');
+    const filters = await page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry))
+      .filter(entry => entry[0] === 'event' && entry[1] === 'filter_select').map(entry => entry[2]));
+    check('a category tap sends filter_name in English in both languages',
+      filters.length === 2 && filters[0].filter_name === 'Food support' && filters[1].filter_name === 'Medical care', JSON.stringify(filters));
+    check('a category tap never sends an empty filter_name',
+      filters.length === 2 && filters.every(f => typeof f.filter_name === 'string' && f.filter_name !== ''), JSON.stringify(filters));
+    check('a category tap keeps the category filter group',
+      filters.length === 2 && filters.every(f => f.filter_group === 'category'), JSON.stringify(filters));
+    check('no errors (filter taps)', problems.length === 0, problems.join(' | '));
     await context.close();
   }
 
