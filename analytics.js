@@ -52,6 +52,7 @@ gtag('config', 'G-S3BPY8ZED8', {
   // Used when a link carries no listing name, so the event can still be
   // traced back to the page that sent it through link_url.
   var UNKNOWN = 'unknown';
+  var WITHHELD = '(withheld)';
 
   function getClickType(link) {
     if (link.classList.contains('btn-report')) return 'report';
@@ -76,11 +77,17 @@ gtag('config', 'G-S3BPY8ZED8', {
     // No name, no event: an unnameable click is dropped rather than recorded
     // as 'unknown', so every resource_click in GA4 points at a named source.
     if (!name) return null;
+    // Domestic violence listings (and any listing marked private by app.js)
+    // are counted under their category and click type only. Red Tail has no
+    // resource key to withhold, but the name and link would each say which
+    // shelter or clinic someone looked at, so neither is sent. The category
+    // total stays, since that is how staff can see demand for this help.
+    var hidden = source && source.hasAttribute('data-track-private');
     return {
-      resource_name: name,
+      resource_name: hidden ? WITHHELD : name,
       resource_category: category || UNKNOWN,
       click_type: getClickType(link),
-      link_url: link.href || link.getAttribute('href') || UNKNOWN
+      link_url: hidden ? WITHHELD : (link.href || link.getAttribute('href') || UNKNOWN)
     };
   }
 
@@ -93,8 +100,10 @@ gtag('config', 'G-S3BPY8ZED8', {
   }
 
   function trackResourceClick(link) {
-    // Every listing is counted in full, domestic violence listings included
-    // (an October 2026 decision: staff want to see which resources are used).
+    // Every listing is counted. Domestic violence listings are counted by
+    // category only (see getResourceParams), the same rule as the Santa
+    // Monica guide, so nobody can tell from analytics which shelter or
+    // clinic a visitor looked at.
     var params = getResourceParams(link);
     if (!params) return;
     gtag('event', 'resource_click', params);
@@ -156,7 +165,11 @@ gtag('config', 'G-S3BPY8ZED8', {
       var term = input.value.trim();
       if (!term || term === lastSearchTerm) return;
       lastSearchTerm = term;
-      if (SENSITIVE_SEARCH.test(term) || PERSONAL_DETAILS.test(term)) term = '(withheld)';
+      // The concept list above can't know what the listings are called, so
+      // app.js also checks the term against private listing names. Searching
+      // a shelter by name shouldn't hand Google the name clicks withhold.
+      if (SENSITIVE_SEARCH.test(term) || PERSONAL_DETAILS.test(term)
+        || (typeof isPrivateSearchTerm === 'function' && isPrivateSearchTerm(term))) term = '(withheld)';
       // app.js records how many listings matched on #grid. A search that
       // found nothing points to a need the directory does not cover yet.
       var grid = document.getElementById('grid');
