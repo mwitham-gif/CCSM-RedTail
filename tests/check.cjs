@@ -358,6 +358,116 @@ async function browserChecks() {
     await context.close();
   }
 
+  // Short share links: a readable key opens the resource, old full-name
+  // links still work, and the copied link is the short form.
+  console.log('Browser checks: short share links');
+  {
+    const short = await openWith('tests/fixtures/hostile.csv', '?share=safe-house');
+    check('a short ?share= key opens the shared resource', (await short.page.locator('.share-hero').count()) === 1 && /Confidential shelter/.test(await short.page.locator('.card').first().innerText()));
+    check('short share link raises no errors', short.problems.length === 0, short.problems.join(' | '));
+    await short.context.close();
+
+    const upper = await openWith('tests/fixtures/hostile.csv', '?share=Safe-House');
+    check('a short key is not case sensitive', (await upper.page.locator('.share-hero').count()) === 1);
+    await upper.context.close();
+
+    const legacy = await openWith('tests/fixtures/hostile.csv', '?share=Safe%20House');
+    check('an old full-name ?share= link still opens the resource', (await legacy.page.locator('.share-hero').count()) === 1 && /Confidential shelter/.test(await legacy.page.locator('.card').first().innerText()));
+    await legacy.context.close();
+
+    const missing = await openWith('tests/fixtures/hostile.csv', '?share=missing-resource');
+    check('an unknown short key shows the helpful fallback', (await missing.page.locator('.share-hero').count()) === 0 && (await missing.page.locator('.empty').count()) === 1);
+    await missing.context.close();
+
+    const keys = await (async () => {
+      const { context, page } = await openWith('data/resources-bilingual-2026-10.csv');
+      const found = await page.evaluate(() => resources.map(resource => getShareKey(resource)));
+      await context.close();
+      return found;
+    })();
+    check('every share key is short, lowercase and URL safe', keys.length > 0 && keys.every(key => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(key) && key.length <= 40), keys.join(', '));
+    check('share keys are unique', new Set(keys).size === keys.length, keys.join(', '));
+  }
+
+  // A "slug" column in the sheet picks the share key, unsafe or duplicate
+  // keys fall back to the automatic one, and old keys keep working.
+  console.log('Browser checks: sheet slug column');
+  {
+    const { context, page, problems } = await openWith('tests/fixtures/slugs.csv');
+    const keys = await page.evaluate(() => resources.map(resource => getShareKey(resource)));
+    check('a sheet slug becomes the share key', keys[0] === 'mode', keys.join(', '));
+    check('the first listing to claim a sheet slug keeps it', keys[1] === 'pantry', keys.join(', '));
+    check('a duplicate sheet slug falls back to the automatic key', keys[2] === 'example-pantry-two', keys.join(', '));
+    check('an unsafe sheet slug falls back to the automatic key', keys[3] === 'example-clinic', keys.join(', '));
+    check('a blank sheet slug uses the automatic key', keys[4] === 'example-library', keys.join(', '));
+    check('no errors (sheet slug column)', problems.length === 0, problems.join(' | '));
+    await context.close();
+
+    const viaSlug = await openWith('tests/fixtures/slugs.csv', '?share=mode');
+    check('a sheet slug link opens the resource', (await viaSlug.page.locator('.share-hero').count()) === 1 && /Rides for seniors/.test(await viaSlug.page.locator('.card').first().innerText()));
+    await viaSlug.context.close();
+
+    const viaAuto = await openWith('tests/fixtures/slugs.csv', '?share=mode-senior-disability');
+    check('the automatic key from before still opens a listing that now has a sheet slug', (await viaAuto.page.locator('.share-hero').count()) === 1);
+    await viaAuto.context.close();
+  }
+
+  // Resource tracking: every click and share carries the resource key, but
+  // domestic violence listings (by category or by DV in the name) are
+  // counted with the name, key and link withheld.
+  console.log('Browser checks: resource tracking');
+  {
+    const { context, page, problems } = await openWith('tests/fixtures/tracking.csv');
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(base).origin });
+    const events = name => page.evaluate(wanted => (window.dataLayer || []).map(entry => Array.from(entry)).filter(entry => entry[0] === 'event' && entry[1] === wanted).map(entry => entry[2]), name);
+    await page.evaluate(() => document.querySelectorAll('.card a').forEach(link => link.addEventListener('click', event => event.preventDefault())));
+
+    await page.locator('.card', { hasText: 'Example Food Pantry' }).locator('.btn-web').click();
+    await page.locator('.card', { hasText: 'Example Shelter' }).locator('.btn-web').click();
+    await page.locator('.card', { hasText: 'Walk-In Clinic' }).locator('.btn-web').click();
+    const clicks = await events('resource_click');
+    check('a normal listing click sends its name, key and link', clicks[0] && clicks[0].resource_name === 'Example Food Pantry' && clicks[0].resource_key === 'example-food-pantry' && clicks[0].link_url === 'https://example.org/pantry', JSON.stringify(clicks[0]));
+    check('a domestic violence category click withholds name, key and link', clicks[1] && clicks[1].resource_name === '(withheld)' && clicks[1].resource_key === '(withheld)' && clicks[1].link_url === '(withheld)' && clicks[1].resource_category === 'Domestic Violence', JSON.stringify(clicks[1]));
+    check('a listing with DV in its name is withheld even under another category', clicks[2] && clicks[2].resource_name === '(withheld)' && clicks[2].resource_key === '(withheld)' && clicks[2].link_url === '(withheld)' && clicks[2].resource_category === 'Legal', JSON.stringify(clicks[2]));
+
+    for (const [label, text] of [['a normal listing', 'Example Food Pantry'], ['a domestic violence listing', 'Example Shelter']]) {
+      const card = page.locator('.card', { hasText: text });
+      await card.locator('.btn-share').click();
+      await card.locator('button[data-copy-index]').click();
+      await page.waitForTimeout(150);
+    }
+    const shares = await events('resource_share');
+    check('copying a link is counted with the resource key', shares[0] && shares[0].resource_key === 'example-food-pantry' && shares[0].share_method === 'copy_link', JSON.stringify(shares[0]));
+    check('copying a domestic violence link is counted with name and key withheld', shares[1] && shares[1].resource_name === '(withheld)' && shares[1].resource_key === '(withheld)', JSON.stringify(shares[1]));
+    check('no errors (resource tracking)', problems.length === 0, problems.join(' | '));
+    await context.close();
+
+    const opened = await openWith('tests/fixtures/tracking.csv', '?share=example-food-pantry');
+    const openEvents = await opened.page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry)).filter(entry => entry[0] === 'event' && entry[1] === 'shared_link_open').map(entry => entry[2]));
+    check('opening a shared link is counted once with its key', openEvents.length === 1 && openEvents[0].resource_key === 'example-food-pantry', JSON.stringify(openEvents));
+    await opened.context.close();
+
+    const openedPrivate = await openWith('tests/fixtures/tracking.csv', '?share=example-shelter');
+    const privateEvents = await openedPrivate.page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry)).filter(entry => entry[0] === 'event' && entry[1] === 'shared_link_open').map(entry => entry[2]));
+    check('opening a shared domestic violence link withholds the name and key', privateEvents.length === 1 && privateEvents[0].resource_name === '(withheld)' && privateEvents[0].resource_key === '(withheld)', JSON.stringify(privateEvents));
+    await openedPrivate.context.close();
+  }
+
+  // A private slug must not reach Google through the page location, and an
+  // old full-name Red Tail link still opens its listing.
+  console.log('Browser checks: old links and private slugs');
+  {
+    const legacy = await openWith('tests/fixtures/tracking.csv', '?share=Example%20Food%20Pantry');
+    check('an old full-name Red Tail link still opens the resource', (await legacy.page.locator('.share-hero').count()) === 1 && /Free groceries/.test(await legacy.page.locator('.card').first().innerText()));
+    const legacyEvents = await legacy.page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e)).filter(e => e[0] === 'event' && e[1] === 'shared_link_open').map(e => e[2]));
+    check('an old full-name link still reports the new resource key', legacyEvents.length === 1 && legacyEvents[0].resource_key === 'example-food-pantry', JSON.stringify(legacyEvents));
+    await legacy.context.close();
+    const priv = await openWith('tests/fixtures/tracking.csv', '?share=example-shelter');
+    const cfg = await priv.page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e)).find(e => e[0] === 'config'));
+    check('a private share slug never reaches page_location', /share=%28withheld%29/.test((cfg && cfg[2].page_location) || '') && !/example-shelter/.test(JSON.stringify(cfg)), JSON.stringify(cfg && cfg[2]));
+    await priv.context.close();
+  }
+
   // Filter taps: the name is recorded in English in both languages, and
   // never empty — a blank filter_name lands in GA4 as (not set).
   console.log('Browser checks: filter taps');
@@ -394,7 +504,7 @@ async function browserChecks() {
     await page.locator('.card', { hasText: 'Amanecer Legal Clinic' }).locator('.btn-web').click();
     await page.locator('.card', { hasText: 'Domestic Cleaning Cooperative' }).locator('.btn-web').click();
     const clicks = await page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry)).filter(entry => entry[0] === 'event' && entry[1] === 'resource_click').map(entry => entry[2]));
-    const withheld = click => Boolean(click) && click.resource_name === '(withheld)' && click.link_url === '(withheld)' && !('resource_key' in click);
+    const withheld = click => Boolean(click) && click.resource_name === '(withheld)' && click.link_url === '(withheld)' && click.resource_key === '(withheld)';
     check('a category typo still counts by category only, with name and link withheld',
       withheld(clicks[0]) && clicks[0].resource_category === 'Domestic Violence' && clicks[0].click_type === 'website', JSON.stringify(clicks[0]));
     check('a DV abbreviation still counts as a domestic violence call',
