@@ -1,0 +1,4 @@
+name,name_es,category,description,description_es,address,phone,website,hours,notes,notes_es
+Example Food Pantry,,Food,Free groceries.,,1 Example St Santa Monica CA 90401,(310) 555-0150,https://example.org/pantry,Mon 9am–12pm,,
+Example Shelter,,Domestic Violence,Confidential shelter.,,Confidential,(800) 555-0151,https://example.org/shelter,24/7,,
+Example Legal Aid – DV Walk-In Clinic,,Legal,Walk-in clinic.,,2 Example St Santa Monica CA 90401,(310) 555-0152,https://example.org/dv-clinic,Tue 9am–12pm,,
