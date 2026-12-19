@@ -29,7 +29,7 @@ const SHELL = [
   'icon-192.png',
   'icon-512.png',
   'manifest.webmanifest',
-  'flyer/redtail-qr.svg',
+  'flyer/redtail-print-qr.svg',
 ];
 
 self.addEventListener('install', event => {
