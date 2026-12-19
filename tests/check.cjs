@@ -239,8 +239,8 @@ async function browserChecks() {
     await second.page.evaluate(() => document.querySelector('.card .btn-web')?.addEventListener('click', event => event.preventDefault()));
     await second.page.click('.card .btn-web');
     const click = await second.page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry)).filter(entry => entry[1] === 'resource_click').pop());
-    check('a click on a domestic violence listing is counted with its name and link',
-      Boolean(click) && click[2].resource_name !== '(withheld)' && /^https:\/\//.test(click[2].link_url), JSON.stringify(click && click[2]));
+    check('a click on a domestic violence listing is counted by category only, with no name or link',
+      Boolean(click) && click[2].resource_name === '(withheld)' && click[2].link_url === '(withheld)' && click[2].resource_category === 'Domestic Violence', JSON.stringify(click && click[2]));
     check('no errors (privacy checks)', problems.length === 0 && second.problems.length === 0, [...problems, ...second.problems].join(' | '));
     await second.context.close();
   }
@@ -376,6 +376,66 @@ async function browserChecks() {
       filters.length === 2 && filters.every(f => f.filter_group === 'category'), JSON.stringify(filters));
     check('no errors (filter taps)', problems.length === 0, problems.join(' | '));
     await context.close();
+  }
+
+  // Domestic violence privacy: a sheet typo, a DV abbreviation, a Spanish
+  // name, and a DV clinic filed under Legal all stay private. The category
+  // total is the point, though, so clicks still count with their category
+  // and click type while the name and link stay withheld. Searching a
+  // private listing by name is withheld too, and Quick exit follows the
+  // same rule as analytics.
+  console.log('Browser checks: domestic violence privacy');
+  {
+    const { context, page, problems } = await openWith('tests/fixtures/dv-privacy.csv');
+    await page.evaluate(() => document.querySelectorAll('.card a').forEach(link => link.addEventListener('click', event => event.preventDefault())));
+    await page.locator('.card', { hasText: 'Harbor Light House' }).locator('.btn-web').click();
+    await page.locator('.card', { hasText: 'Cedar Point' }).locator('.btn-call').click();
+    await page.locator('.card', { hasText: 'Willow Legal Clinic' }).locator('.btn-web').click();
+    await page.locator('.card', { hasText: 'Amanecer Legal Clinic' }).locator('.btn-web').click();
+    await page.locator('.card', { hasText: 'Domestic Cleaning Cooperative' }).locator('.btn-web').click();
+    const clicks = await page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry)).filter(entry => entry[0] === 'event' && entry[1] === 'resource_click').map(entry => entry[2]));
+    const withheld = click => Boolean(click) && click.resource_name === '(withheld)' && click.link_url === '(withheld)' && !('resource_key' in click);
+    check('a category typo still counts by category only, with name and link withheld',
+      withheld(clicks[0]) && clicks[0].resource_category === 'Domestic Violence' && clicks[0].click_type === 'website', JSON.stringify(clicks[0]));
+    check('a DV abbreviation still counts as a domestic violence call',
+      withheld(clicks[1]) && clicks[1].resource_category === 'Domestic Violence' && clicks[1].click_type === 'call', JSON.stringify(clicks[1]));
+    check('a DV clinic under Legal is counted without its name or link',
+      withheld(clicks[2]) && clicks[2].resource_category === 'Legal', JSON.stringify(clicks[2]));
+    check('a Spanish domestic violence name keeps a listing private',
+      withheld(clicks[3]) && clicks[3].resource_category === 'Legal', JSON.stringify(clicks[3]));
+    check('an unrelated listing with "domestic" in its name keeps its name',
+      Boolean(clicks[4]) && clicks[4].resource_name === 'Domestic Cleaning Cooperative', JSON.stringify(clicks[4]));
+    check('aggregate domestic violence clicks still count',
+      clicks.filter(click => click.resource_category === 'Domestic Violence').length === 2, JSON.stringify(clicks));
+
+    const searches = async term => {
+      await page.fill('#search', term);
+      await page.waitForTimeout(1700);
+      return page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry))
+        .filter(entry => entry[0] === 'event' && entry[1] === 'resource_search').map(entry => entry[2].search_term));
+    };
+    for (const term of ['Harbor Light', 'harb', 'Luz del Puerto', 'Amanecer']) {
+      const sent = await searches(term);
+      check(`a private listing name search is withheld: "${term}"`, sent[sent.length - 1] === '(withheld)', `sent: ${sent[sent.length - 1]}`);
+    }
+    const ordinary = await searches('clinic');
+    check('a shared word like "clinic" still reaches reports', ordinary[ordinary.length - 1] === 'clinic', `sent: ${ordinary[ordinary.length - 1]}`);
+
+    await page.fill('#search', '');
+    await page.click('[data-category="Legal"]');
+    await page.waitForTimeout(200);
+    check('Quick exit shows in a category that contains a private listing', await page.locator('#quick-exit').isVisible());
+    await page.click('[data-category="Food"]');
+    await page.waitForTimeout(200);
+    check('Quick exit still hides where no private listing is in view', !(await page.locator('#quick-exit').isVisible()));
+    check('no errors (domestic violence privacy)', problems.length === 0, problems.join(' | '));
+    await context.close();
+
+    const shared = await openWith('tests/fixtures/dv-privacy.csv', '?share=Willow%20Legal%20Clinic%20%E2%80%93%20DV%20Walk-In');
+    check('Quick exit shows on a shared DV clinic filed under Legal',
+      (await shared.page.locator('.card').count()) === 1 && await shared.page.locator('#quick-exit').isVisible());
+    check('no errors (shared private listing)', shared.problems.length === 0, shared.problems.join(' | '));
+    await shared.context.close();
   }
 
   await browser.close();
