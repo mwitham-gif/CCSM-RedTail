@@ -321,6 +321,7 @@ const FIELD_ALIASES = {
   notes_es: ['notes_es', 'notes es', 'eligibility es', 'requirements es', 'notas', 'notas_es'],
   tags: ['tags', 'tag', 'highlights', 'quick tags', 'quick_tag', 'quick tags'],
   tags_es: ['tags_es', 'tags es', 'tag es', 'highlights es', 'etiquetas', 'etiquetas_es'],
+  slug: ['slug', 'share key', 'link key', 'url key'],
 };
 
 const CATEGORY_ALIASES = {
@@ -370,6 +371,94 @@ function getReportHref(resource) {
 
 function getBasePageUrl() {
   return window.location.origin + window.location.pathname;
+}
+
+// Short, readable share keys: "MODE – Senior & Disability Transportation"
+// becomes "mode-senior-disability". Built from the English name, so the link
+// is the same in both languages. If two listings would share a key, more
+// words are added until each is unique, then a number as a last resort.
+const SLUG_STOPWORDS = new Set(['a', 'an', 'and', 'at', 'for', 'in', 'of', 'on', 'or', 'the', 'to']);
+const SLUG_START_WORDS = 3;
+const SHEET_SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
+const SHEET_SLUG_MAX = 40;
+let sharedOpenTracked = false;
+let slugCacheSource = null;
+let slugByResource = new Map();
+let resourceBySlug = new Map();
+let resourceByOldSlug = new Map();
+
+function getSlugWords(resource) {
+  return getField(resource, 'name')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/&/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter(Boolean);
+}
+
+function buildSlugs() {
+  if (slugCacheSource === resources) return;
+  slugCacheSource = resources;
+  slugByResource = new Map();
+  resourceBySlug = new Map();
+  resourceByOldSlug = new Map();
+
+  const wordLists = resources.map(resource => {
+    const all = getSlugWords(resource);
+    const meaningful = all.filter(word => !SLUG_STOPWORDS.has(word));
+    return meaningful.length ? meaningful : all;
+  });
+
+  // A "slug" column in the sheet wins over the automatic key, so a listing
+  // can be renamed without breaking its link. Only clean keys are used
+  // (lowercase letters, digits and single hyphens), and the first listing to
+  // claim a key keeps it. Everything else falls back to the automatic key.
+  resources.forEach(resource => {
+    const wanted = getField(resource, 'slug').toLowerCase();
+    if (SHEET_SLUG_PATTERN.test(wanted) && wanted.length <= SHEET_SLUG_MAX && !resourceBySlug.has(wanted)) {
+      slugByResource.set(resource, wanted);
+      resourceBySlug.set(wanted, resource);
+    }
+  });
+
+  resources.forEach((resource, index) => {
+    if (slugByResource.has(resource)) return;
+    const words = wordLists[index];
+    let count = Math.min(SLUG_START_WORDS, words.length);
+    let slug = words.slice(0, count).join('-');
+    while (resourceBySlug.has(slug) && count < words.length) {
+      count += 1;
+      slug = words.slice(0, count).join('-');
+    }
+    const base = slug || 'resource';
+    let candidate = base;
+    let number = 2;
+    while (resourceBySlug.has(candidate)) {
+      candidate = `${base}-${number}`;
+      number += 1;
+    }
+    slugByResource.set(resource, candidate);
+    resourceBySlug.set(candidate, resource);
+  });
+
+  // A listing that got a sheet slug keeps answering to the automatic key it
+  // had before, so links already shared do not break.
+  resources.forEach((resource, index) => {
+    if (!getField(resource, 'slug')) return;
+    const words = wordLists[index];
+    const old = words.slice(0, Math.min(SLUG_START_WORDS, words.length)).join('-');
+    if (old && !resourceBySlug.has(old) && !resourceByOldSlug.has(old)) {
+      resourceByOldSlug.set(old, resource);
+    }
+  });
+}
+
+function getShareKey(resource) {
+  buildSlugs();
+  return slugByResource.get(resource) || encodeURIComponent(getField(resource, 'name').trim());
 }
 
 // Listings that must never be named in analytics. Their clicks are still
@@ -478,8 +567,14 @@ function isPrivateSearchTerm(term) {
   });
 }
 
-function getShareKey(resource) {
-  return encodeURIComponent(getField(resource, 'name').trim());
+function trackResourceEvent(eventName, resource, extra) {
+  if (typeof gtag !== 'function') return;
+  const hidden = isPrivateTrackResource(resource);
+  gtag('event', eventName, Object.assign({
+    resource_name: hidden ? '(withheld)' : getField(resource, 'name'),
+    resource_key: hidden ? '(withheld)' : getShareKey(resource),
+    resource_category: normalizeCategory(resource),
+  }, extra || {}));
 }
 
 function getSharePageUrl(resource) {
@@ -714,11 +809,13 @@ async function copyResourceLink(idx) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(clipboardText);
+      trackResourceEvent('resource_share', resource, { share_method: 'copy_link' });
       closeShareMenus();
       showToast(T[lang].linkCopied);
       return;
     }
 
+    trackResourceEvent('resource_share', resource, { share_method: 'copy_link' });
     window.prompt(T[lang].copyPrompt, clipboardText);
   } catch (error) {
     window.prompt(T[lang].copyPrompt, shareData.url);
@@ -1126,7 +1223,14 @@ document.addEventListener('keydown', event => {
 
 function getShareModeResource() {
   if (!shareResourceKey) return null;
-  return resources.find(resource => getField(resource, 'name') === shareResourceKey) || null;
+  buildSlugs();
+  // Short keys are the normal link. The full-name form is kept so links
+  // already texted, printed or emailed keep working.
+  const key = shareResourceKey.toLowerCase();
+  return resourceBySlug.get(key)
+    || resourceByOldSlug.get(key)
+    || resources.find(resource => getField(resource, 'name') === shareResourceKey)
+    || null;
 }
 
 // Elements are addressed by id throughout. Guard every write so that markup
@@ -1305,7 +1409,7 @@ function renderResourceCard(resource, i, query = '') {
   const trackName = getField(resource, 'name');
 
   return `
-    <div class="card" data-track-name="${escapeAttr(trackName)}" data-track-category="${escapeAttr(cat)}"${isPrivateTrackResource(resource) ? ' data-track-private="1"' : ''}>
+    <div class="card" data-track-name="${escapeAttr(trackName)}" data-track-category="${escapeAttr(cat)}" data-track-key="${escapeAttr(getShareKey(resource))}"${isPrivateTrackResource(resource) ? ' data-track-private="1"' : ''}>
       <div class="card-header">
         <div class="card-icon icon-${escapeAttr(categoryClass)}">${getCategoryIcon(cat)}</div>
         <div class="card-title-block">
@@ -1391,6 +1495,10 @@ function renderSharePage() {
     </div>
     ${renderResourceCard(resource, 0)}
   `);
+  if (!sharedOpenTracked) {
+    sharedOpenTracked = true;
+    trackResourceEvent('shared_link_open', resource);
+  }
   return true;
 }
 
