@@ -88,8 +88,11 @@ function staticChecks() {
   // filter_name that landed in GA4 as (not set).
   check('filter tiles stamp the English label for analytics',
     app.includes('data-filter-label="${escapeAttr(CAT_LABELS.en[cat] || cat)}"'));
-  check('filter_select reads the English label, never the tile icon',
-    read('analytics.js').includes("getAttribute('data-filter-label')") && !read('analytics.js').includes("querySelector('span:first-child')"));
+  // app.js reports the tap after rendering, since only it knows the result
+  // count; the English label comes from CAT_LABELS, never from tile text.
+  check('filter_select sends the English label and result count from app.js',
+    app.includes('filter_name: CAT_LABELS.en[tapped] || tapped') && app.includes('result_count: filtered_cache.length')
+    && !read('analytics.js').includes("querySelector('span:first-child')"));
   check('report emails go to help@communitycorp.org', /const REPORT_EMAIL = 'help@communitycorp\.org';/.test(app));
 }
 
@@ -135,6 +138,25 @@ async function browserChecks() {
     const context = await browser.newContext({ serviceWorkers: 'block' });
     const csv = fs.readFileSync(path.join(ROOT, csvFile), 'utf8');
     await context.route(/docs\.google\.com/, route => route.fulfill({ body: csv, contentType: 'text/csv', headers: { 'access-control-allow-origin': '*' } }));
+    await context.route(/googletagmanager\.com|google-analytics\.com/, route => route.fulfill({ body: '', contentType: 'text/javascript' }));
+    await context.route(/weather\.com/, route => route.fulfill({ body: '<title>weather</title>', contentType: 'text/html' }));
+    const page = await context.newPage();
+    const problems = [];
+    page.on('pageerror', error => problems.push(`page error: ${error.message}`));
+    page.on('console', message => {
+      if (message.type() === 'error' || /Content Security Policy/i.test(message.text())) problems.push(message.text());
+    });
+    page.on('dialog', dialog => { problems.push(`dialog opened: ${dialog.message()}`); dialog.dismiss(); });
+    await page.goto(base + query);
+    await page.waitForSelector('.card, .empty', { timeout: 15000 });
+    return { context, page, problems };
+  }
+
+  // The same page, fed CSV text a test builds itself (more listings than a
+  // fixture wants to carry, or a sheet that fails with a given status).
+  async function openWithCsv(csv, query = '', sheetStatus = 200) {
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    await context.route(/docs\.google\.com/, route => route.fulfill({ status: sheetStatus, body: csv, contentType: 'text/csv', headers: { 'access-control-allow-origin': '*' } }));
     await context.route(/googletagmanager\.com|google-analytics\.com/, route => route.fulfill({ body: '', contentType: 'text/javascript' }));
     await context.route(/weather\.com/, route => route.fulfill({ body: '<title>weather</title>', contentType: 'text/html' }));
     const page = await context.newPage();
@@ -205,7 +227,7 @@ async function browserChecks() {
     const { context, page, problems } = await openWith('tests/fixtures/hostile.csv', '?share=Safe%20House&q=secret');
     const config = await page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry)).find(entry => entry[0] === 'config'));
     const settings = (config && config[2]) || {};
-    check('a shared link never sends the resource name', /share=%28withheld%29/.test(settings.page_location || '') && !/Safe/.test(JSON.stringify(settings)), JSON.stringify(settings));
+    check('a shared link never sends the resource name', !/share=/.test(settings.page_location || '') && !/Safe/.test(JSON.stringify(settings)), JSON.stringify(settings));
     check('an old ?q= link never sends the search', !/secret/.test(JSON.stringify(settings)));
     check('Google signals and ad personalization stay off', settings.allow_google_signals === false && settings.allow_ad_personalization_signals === false);
     check('a shared link keeps the fixed page title', settings.page_title === SITE_TITLE && (await page.title()) === SITE_TITLE, `${settings.page_title} / ${await page.title()}`);
@@ -226,12 +248,16 @@ async function browserChecks() {
     check('an ordinary search is still counted', sent[sent.length - 1] === 'groceries');
     await searches('zzqxv nothing');
     const empty = await second.page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry))
-      .filter(entry => entry[0] === 'event' && entry[1] === 'search_no_results').map(entry => entry[2].search_term));
-    check('a search that finds nothing is reported as such', empty[empty.length - 1] === 'zzqxv nothing', `sent: ${empty.join(', ')}`);
+      .filter(entry => entry[0] === 'event' && entry[1] === 'resource_search').map(entry => entry[2]).pop());
+    check('a search that finds nothing is reported as such, on the search event itself',
+      empty.search_term === 'zzqxv nothing' && empty.search_outcome === 'no_results' && empty.result_count === 0, JSON.stringify(empty));
     await searches('asylum zzqxv');
     const emptySensitive = await second.page.evaluate(() => (window.dataLayer || []).map(entry => Array.from(entry))
-      .filter(entry => entry[0] === 'event' && entry[1] === 'search_no_results').map(entry => entry[2].search_term));
-    check('a sensitive search that finds nothing is still withheld', emptySensitive[emptySensitive.length - 1] === '(withheld)');
+      .filter(entry => entry[0] === 'event' && entry[1] === 'resource_search').map(entry => entry[2]).pop());
+    check('a sensitive search that finds nothing is still withheld',
+      emptySensitive.search_term === '(withheld)' && emptySensitive.search_outcome === 'withheld_no_results', JSON.stringify(emptySensitive));
+    check('the retired search_no_results event never fires', await second.page.evaluate(() => (window.dataLayer || [])
+      .map(entry => Array.from(entry)).filter(entry => entry[1] === 'search_no_results').length) === 0);
 
     await second.page.fill('#search', '');
     await second.page.click('[data-category="Domestic Violence"]');
@@ -311,7 +337,7 @@ async function browserChecks() {
       const card = page.locator('.card').first();
       const expected = await card.getAttribute('data-track-name');
       expectedNames[l] = expected;
-      for (const [selector, type] of [['.btn-call', 'call'], ['.btn-web', 'website'], ['.btn-report', 'report']]) {
+      for (const [selector, type] of [['.btn-call', 'call'], ['.btn-web', 'website'], ['.btn-report', 'report_error']]) {
         await card.locator(selector).click();
         const params = await lastClick();
         check(`a ${type} click sends every parameter (${l})`, complete(params) && params.click_type === type && params.resource_name === expected, JSON.stringify(params));
@@ -322,7 +348,7 @@ async function browserChecks() {
       check(`a share-by-email click is told apart from contacting the listing (${l})`, complete(shared) && shared.click_type === 'share_email', JSON.stringify(shared));
       await page.locator('#footer-contact a').click();
       const footer = await lastClick();
-      check(`the Resident Services email is counted (${l})`, complete(footer) && footer.resource_name === 'CCSM Resident Services' && footer.click_type === 'email', JSON.stringify(footer));
+      check(`the Resident Services email is counted (${l})`, complete(footer) && footer.resource_name === 'CCSM Resident Services' && footer.click_type === 'email_provider', JSON.stringify(footer));
       await page.locator('.card .btn-web').first().click({ button: 'middle' });
       const middle = await lastClick();
       check(`a middle-click (new tab) is counted (${l})`, complete(middle) && middle.click_type === 'website', JSON.stringify(middle));
@@ -464,7 +490,7 @@ async function browserChecks() {
     await legacy.context.close();
     const priv = await openWith('tests/fixtures/tracking.csv', '?share=example-shelter');
     const cfg = await priv.page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e)).find(e => e[0] === 'config'));
-    check('a private share slug never reaches page_location', /share=%28withheld%29/.test((cfg && cfg[2].page_location) || '') && !/example-shelter/.test(JSON.stringify(cfg)), JSON.stringify(cfg && cfg[2]));
+    check('a private share slug never reaches page_location', !/share=/.test((cfg && cfg[2].page_location) || '') && !/example-shelter/.test(JSON.stringify(cfg)), JSON.stringify(cfg && cfg[2]));
     await priv.context.close();
   }
 
@@ -546,6 +572,306 @@ async function browserChecks() {
       (await shared.page.locator('.card').count()) === 1 && await shared.page.locator('#quick-exit').isVisible());
     check('no errors (shared private listing)', shared.problems.length === 0, shared.problems.join(' | '));
     await shared.context.close();
+  }
+
+  // Policy analytics (December 18 plan): search quality and flushing, the
+  // allowlisted track() helper, guide_load, click classification, shares,
+  // prints, expands, impressions, staff mode, shared-link outcomes and
+  // outgoing UTM tags. Private listings stay category-only in every event.
+  console.log('Browser checks: policy analytics');
+  {
+    const eventsOn = (page, name) => page.evaluate(wanted => (window.dataLayer || []).map(entry => Array.from(entry))
+      .filter(entry => entry[0] === 'event' && entry[1] === wanted).map(entry => entry[2]), name);
+    const longDesc = 'Free groceries every week for neighbors who need them. '.repeat(5).trim();
+    const longNotes = 'Bring a bag and a photo ID if you have one. '.repeat(4).trim();
+    const analyticsCsv = [
+      'name,name_es,category,description,description_es,address,phone,website,hours,notes,notes_es',
+      `Example Food Pantry,,Food,${longDesc},,1 Example St Santa Monica CA 90401,(310) 555-0211,https://example.org/pantry?ref=sheet#hours,Sunday 9am-12pm,${longNotes},`,
+      `Example Shelter,,Domestic Violence,${'Confidential shelter and support line. '.repeat(6).trim()},,Confidential,(800) 555-0151,https://example.org/shelter,24/7,,`,
+      'Example Tagged Clinic,,Medical,Clinic that arrived with its own tags.,,2 Example St Santa Monica CA 90401,(310) 555-0152,https://example.org/clinic?utm_source=partner&utm_medium=print,Mon 9am-5pm,,',
+      'County Helpline,,Benefits,Call for local help and referrals.,,Online,211,https://example.org/helpline,24/7,,',
+      'Example Legal Aid,,Legal,Legal help for tenants.,,3 Example St Santa Monica CA 90401,(310) 555-0153,https://example.org/legal,Tue 9am-12pm,,',
+    ].join('\n');
+
+    const { context, page, problems } = await openWithCsv(analyticsCsv);
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(base).origin });
+    await page.evaluate(() => {
+      document.addEventListener('click', event => { if (event.target.closest('a[href]')) event.preventDefault(); });
+      window.print = () => {};
+    });
+    const loads = await eventsOn(page, 'guide_load');
+    check('guide_load fires once with status, count, timing, connection and entry',
+      loads.length === 1 && loads[0].load_status === 'success' && loads[0].error_type === 'none'
+      && loads[0].listing_count === 5 && typeof loads[0].load_ms === 'number'
+      && ['slow', 'medium', 'fast', 'unknown'].includes(loads[0].connection_bucket)
+      && loads[0].entry_type === 'directory' && loads[0].guide_language === 'en'
+      && loads[0].view_type === 'directory' && loads[0].traffic_type === 'public', JSON.stringify(loads));
+
+    // Outgoing UTM tags: cards only, never private listings, never over a
+    // listing's own tags, and the sheet's query and fragment ride along.
+    const pantry = page.locator('.card', { hasText: 'Example Food Pantry' });
+    const shelter = page.locator('.card', { hasText: 'Example Shelter' });
+    const pantryHref = await pantry.locator('.btn-web').getAttribute('href');
+    check('a card website link is tagged for the provider, keeping its query and fragment',
+      pantryHref.includes('ref=sheet') && pantryHref.includes('utm_source=ccsm-redtail-resource-guide')
+      && pantryHref.includes('utm_medium=referral') && pantryHref.includes('utm_campaign=always-on')
+      && pantryHref.endsWith('#hours'), pantryHref);
+    check('a private listing is never UTM tagged',
+      (await shelter.locator('.btn-web').getAttribute('href')) === 'https://example.org/shelter');
+    check('a listing with its own UTM tags keeps them exactly',
+      (await page.locator('.card', { hasText: 'Example Tagged Clinic' }).locator('.btn-web').getAttribute('href'))
+        === 'https://example.org/clinic?utm_source=partner&utm_medium=print');
+    check('call and maps links are not UTM tagged',
+      !/utm_/.test(await pantry.locator('.btn-call').getAttribute('href'))
+      && !/utm_/.test(await pantry.locator('.card-map-link').getAttribute('href')));
+
+    // Impressions: half visible for a second, once per listing per view.
+    await pantry.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => (window.dataLayer || []).map(e => Array.from(e))
+      .some(e => e[1] === 'resource_impression' && e[2].resource_key === 'example-food-pantry'), null, { timeout: 6000 });
+    await shelter.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => (window.dataLayer || []).map(e => Array.from(e))
+      .some(e => e[1] === 'resource_impression' && e[2].resource_category === 'Domestic Violence'), null, { timeout: 6000 });
+    const impressions = await eventsOn(page, 'resource_impression');
+    const pantryImpression = impressions.find(e => e.resource_key === 'example-food-pantry');
+    check('an impression carries discovery method and position bucket',
+      pantryImpression && pantryImpression.discovery_method === 'all_listings' && pantryImpression.result_position_bucket === '1_3',
+      JSON.stringify(impressions));
+    check('a private impression withholds name and key, keeping category and bucket',
+      impressions.filter(e => e.resource_category === 'Domestic Violence')
+        .every(e => e.resource_name === '(withheld)' && e.resource_key === '(withheld)' && e.result_position_bucket)
+      && !JSON.stringify(impressions).includes('Example Shelter'), JSON.stringify(impressions));
+
+    // Expands: opening counts, closing doesn't, private stays withheld.
+    await pantry.locator('button[data-toggle-section="desc"]').click();
+    await page.locator('.card', { hasText: 'Example Food Pantry' }).locator('button[data-toggle-section="notes"]').click();
+    await page.locator('.card', { hasText: 'Example Shelter' }).locator('button[data-toggle-section="desc"]').click();
+    await page.locator('.card', { hasText: 'Example Food Pantry' }).locator('button[data-toggle-section="desc"]').click();
+    const expands = await eventsOn(page, 'resource_expand');
+    check('Read more opens count by section, and closing sends nothing',
+      expands.length === 3 && expands[0].detail_section === 'description' && expands[1].detail_section === 'notes'
+      && expands[0].resource_key === 'example-food-pantry', JSON.stringify(expands));
+    check('a private expand withholds name and key',
+      expands[2] && expands[2].resource_name === '(withheld)' && expands[2].resource_key === '(withheld)'
+      && expands[2].resource_category === 'Domestic Violence', JSON.stringify(expands[2]));
+
+    // Click classification and cleaned links.
+    const card = page.locator('.card', { hasText: 'Example Food Pantry' });
+    await card.locator('.card-map-link').click();
+    await card.locator('.btn-web').click();
+    await card.locator('.btn-call').click();
+    await card.locator('.btn-report').click();
+    await card.locator('.btn-share').click();
+    await card.locator('a.share-option').click();
+    await page.locator('#footer-contact a').click();
+    const clicks = await eventsOn(page, 'resource_click');
+    check('an address tap is directions, not website, and the address stays out',
+      clicks[0].click_type === 'directions' && clicks[0].click_intent === 'contact'
+      && clicks[0].link_url === 'https://www.google.com/maps/search/'
+      && clicks[0].discovery_method === 'all_listings' && clicks[0].result_position_bucket === '1_3', JSON.stringify(clicks[0]));
+    check('a website click sends a cleaned link with beacon transport',
+      clicks[1].link_url === 'https://example.org/pantry' && clicks[1].transport_type === 'beacon'
+      && clicks[1].click_intent === 'contact', JSON.stringify(clicks[1]));
+    check('a call sends the destination type, not the number',
+      clicks[2].click_type === 'call' && clicks[2].link_url === 'phone', JSON.stringify(clicks[2]));
+    check('reporting an error is its own type and intent, with no composed email',
+      clicks[3].click_type === 'report_error' && clicks[3].click_intent === 'report' && clicks[3].link_url === 'email',
+      JSON.stringify(clicks[3]));
+    check('share-by-email is a share intent, never a contact',
+      clicks[4].click_type === 'share_email' && clicks[4].click_intent === 'share' && clicks[4].link_url === 'email',
+      JSON.stringify(clicks[4]));
+    check('Resident Services has a real key and counts as contact',
+      clicks[5].resource_key === 'ccsm-resident-services' && clicks[5].click_type === 'email_provider'
+      && clicks[5].click_intent === 'contact' && clicks[5].resource_category === 'Resident Services', JSON.stringify(clicks[5]));
+
+    // Shares: email and print join copy, private listings withheld.
+    const shelterCard = page.locator('.card', { hasText: 'Example Shelter' });
+    await shelterCard.locator('.btn-share').click();
+    await shelterCard.locator('a.share-option').click();
+    await page.locator('.card', { hasText: 'Example Shelter' }).locator('.btn-share').click();
+    await page.locator('.card', { hasText: 'Example Shelter' }).locator('button[data-print-index]').click();
+    await page.waitForTimeout(200);
+    const shares = await eventsOn(page, 'resource_share');
+    check('emailing a listing counts as a share as well as a click',
+      shares[0] && shares[0].share_method === 'email' && shares[0].resource_key === 'example-food-pantry', JSON.stringify(shares));
+    check('emailing and printing a private listing withhold name and key',
+      shares.slice(1).length === 2 && shares.slice(1).every(e => e.resource_name === '(withheld)' && e.resource_key === '(withheld)')
+      && shares[2].share_method === 'print_pdf', JSON.stringify(shares));
+
+    // Search quality first, then collection: every flush route, with topic,
+    // outcome, count and category on the one resource_search event.
+    await page.fill('#search', 'I need help');
+    check('"I need help" shows the full list instead of no resources', (await page.locator('.card').count()) === 5);
+    await page.keyboard.press('Enter');
+    let searches = await eventsOn(page, 'resource_search');
+    check('Enter flushes the search, lowercased, with outcome and count',
+      searches.length === 1 && searches[0].search_term === 'i need help' && searches[0].search_outcome === 'results'
+      && searches[0].result_count === 5 && searches[0].search_topic === 'unmatched' && searches[0].active_category === 'All',
+      JSON.stringify(searches));
+    await page.fill('#search', '211');
+    check('211 finds the listing whose phone is 211, first',
+      /County Helpline/.test(await page.locator('.card-name').first().innerText()));
+    await page.click('#clear-search');
+    searches = await eventsOn(page, 'resource_search');
+    check('clearing flushes the search instead of cancelling it',
+      searches.length === 2 && searches[1].search_term === '211' && searches[1].search_outcome === 'results', JSON.stringify(searches));
+    await page.fill('#search', 'Sunday');
+    check('hours are searchable', /Example Food Pantry/.test(await page.locator('#grid').innerText()));
+    await page.evaluate(() => document.getElementById('search').blur());
+    searches = await eventsOn(page, 'resource_search');
+    check('blur flushes the search', searches.length === 3 && searches[2].search_term === 'sunday', JSON.stringify(searches));
+    await page.fill('#search', 'zzqxv nothing');
+    await page.click('#clear-search');
+    searches = await eventsOn(page, 'resource_search');
+    check('a failed search cleared at once still counts as no_results',
+      searches.length === 4 && searches[3].search_outcome === 'no_results' && searches[3].result_count === 0
+      && searches[3].search_topic === 'unmatched', JSON.stringify(searches));
+    check('search_no_results is retired', (await eventsOn(page, 'search_no_results')).length === 0);
+    await page.fill('#search', 'domestic violence');
+    await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+    searches = await eventsOn(page, 'resource_search');
+    check('page hide flushes, and a sensitive search keeps its topic without its words',
+      searches.length === 5 && searches[4].search_term === '(withheld)'
+      && searches[4].search_topic === 'Domestic Violence' && searches[4].search_outcome === 'withheld_results',
+      JSON.stringify(searches));
+    await page.fill('#search', 'groceries');
+    await page.locator('.card', { hasText: 'Example Food Pantry' }).locator('.btn-web').click();
+    const order = await page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e))
+      .filter(e => e[0] === 'event').map(e => e[1] === 'resource_search' ? `search:${e[2].search_term}:${e[2].search_topic}` : e[1]));
+    check('a result click flushes its search first, with the Food topic',
+      order.lastIndexOf('search:groceries:Food') !== -1
+      && order.lastIndexOf('search:groceries:Food') < order.lastIndexOf('resource_click'), order.join(', '));
+    const searchClick = (await eventsOn(page, 'resource_click')).pop();
+    check('a click found by searching says so', searchClick.discovery_method === 'search', JSON.stringify(searchClick));
+
+    // Spanish stamping, filter counts, and category sharing.
+    await page.fill('#search', '');
+    await page.click('#btn-es');
+    const languages = await eventsOn(page, 'language_select');
+    check('switching to Spanish counts, carrying the new language',
+      languages.length === 1 && languages[0].guide_language === 'es', JSON.stringify(languages));
+    await page.click('[data-category="Food"]');
+    const filters = await eventsOn(page, 'filter_select');
+    check('a Spanish filter tap keeps the English name and gains the result count',
+      filters.length === 1 && filters[0].filter_name === 'Food support' && filters[0].result_count === 1
+      && filters[0].guide_language === 'es', JSON.stringify(filters));
+    await page.click('[data-share-menu="category"]');
+    await page.click('[data-action="copy-category"]');
+    await page.waitForTimeout(150);
+    await page.click('[data-share-menu="category"]');
+    await page.click('[data-guide-share-email]');
+    await page.click('[data-share-menu="category"]');
+    await page.click('[data-action="print-category"]');
+    await page.waitForTimeout(200);
+    const guideShares = await eventsOn(page, 'guide_share');
+    check('copying, emailing and printing a category all count',
+      guideShares.map(e => e.share_method).join(',') === 'copy_link,email,print_pdf'
+      && guideShares.every(e => e.share_scope === 'category' && e.resource_category === 'Food' && e.listing_count === 1 && e.guide_language === 'es'),
+      JSON.stringify(guideShares));
+
+    // The allowlist refuses new events and drops unnamed parameters.
+    const allowlist = await page.evaluate(() => {
+      const refused = window.guideTrack('made_up_event', { search_term: 'secret words' });
+      window.guideTrack('language_select', { typed_text: 'secret words', search_term: 'secret' });
+      const events = (window.dataLayer || []).map(e => Array.from(e)).filter(e => e[0] === 'event');
+      return {
+        refused,
+        madeUp: events.filter(e => e[1] === 'made_up_event').length,
+        last: events.filter(e => e[1] === 'language_select').pop()[2],
+      };
+    });
+    check('the track helper refuses events and parameters outside the schema',
+      allowlist.refused === false && allowlist.madeUp === 0
+      && !('typed_text' in allowlist.last) && !('search_term' in allowlist.last), JSON.stringify(allowlist));
+    check('no errors (policy analytics)', problems.length === 0, problems.join(' | '));
+    await context.close();
+
+    // More than one page of listings: Show more finally renders in a test.
+    const manyCsv = ['name,category,description,address,phone,website,hours',
+      ...Array.from({ length: 30 }, (_, i) => `Example Resource ${String(i + 1).padStart(2, '0')},Food,Free groceries.,1 Example St Santa Monica CA 90401,(310) 555-01${String(i).padStart(2, '0')},https://example.org/r${i + 1},Mon 9am-12pm`),
+    ].join('\n');
+    const many = await openWithCsv(manyCsv);
+    check('24 listings render before Show more', (await many.page.locator('.card').count()) === 24);
+    await many.page.locator('.card').first().scrollIntoViewIfNeeded();
+    await many.page.waitForFunction(() => (window.dataLayer || []).map(e => Array.from(e))
+      .some(e => e[1] === 'resource_impression'), null, { timeout: 6000 });
+    await many.page.click('[data-action="show-more"]');
+    check('Show more reveals the rest', (await many.page.locator('.card').count()) === 30);
+    const expanded = await eventsOn(many.page, 'results_expand');
+    check('results_expand carries the category and full total',
+      expanded.length === 1 && expanded[0].active_category === 'All' && expanded[0].result_count === 30, JSON.stringify(expanded));
+    check('listings past the first page sit in the 25_plus bucket',
+      (await many.page.locator('.card').last().getAttribute('data-track-position')) === '25_plus');
+    const firstKey = await many.page.locator('.card').first().getAttribute('data-track-key');
+    await many.page.locator('.card').first().scrollIntoViewIfNeeded();
+    await many.page.waitForTimeout(1400);
+    const manyImpressions = await eventsOn(many.page, 'resource_impression');
+    check('Show more keeps the view, so a seen card is not counted again',
+      manyImpressions.filter(e => e.resource_key === firstKey).length === 1, JSON.stringify(manyImpressions));
+    await many.context.close();
+
+    // An outage is an event, and it survives typing.
+    const outage = await openWithCsv('', '', 500);
+    const failedLoads = await eventsOn(outage.page, 'guide_load');
+    check('a failed sheet load names its failure mode',
+      failedLoads.length === 1 && failedLoads[0].load_status === 'failure' && failedLoads[0].error_type === 'http'
+      && failedLoads[0].listing_count === 0 && failedLoads[0].view_type === 'load_error', JSON.stringify(failedLoads));
+    await outage.page.fill('#search', 'food');
+    await outage.page.waitForTimeout(200);
+    check('the outage panel and Try again survive a keystroke',
+      (await outage.page.locator('.empty.outage').count()) === 1
+      && (await outage.page.locator('[data-action="retry-load"]').count()) === 1);
+    check('typing during an outage invents no search', (await eventsOn(outage.page, 'resource_search')).length === 0);
+    await outage.context.close();
+
+    // Staff mode and page-location hygiene, UTMs kept.
+    const staff = await openWithCsv(analyticsCsv, '?staff=1&utm_source=linkedin&utm_medium=social&utm_campaign=guide-launch');
+    const staffConfig = await staff.page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e)).find(e => e[0] === 'config')[2]);
+    check('UTMs reach GA4 while the staff switch does not',
+      /utm_source=linkedin/.test(staffConfig.page_location) && !/staff=/.test(staffConfig.page_location), staffConfig.page_location);
+    check('?staff=1 marks every event internal', (await eventsOn(staff.page, 'guide_load'))[0].traffic_type === 'internal');
+    await staff.page.goto(base);
+    await staff.page.waitForSelector('.card, .empty');
+    check('the staff flag sticks in this browser', (await eventsOn(staff.page, 'guide_load'))[0].traffic_type === 'internal');
+    await staff.page.goto(base + '?staff=0');
+    await staff.page.waitForSelector('.card, .empty');
+    check('?staff=0 clears it', (await eventsOn(staff.page, 'guide_load'))[0].traffic_type === 'public');
+    await staff.context.close();
+
+    // Shared links: found, missing and unknown, by scope.
+    const catLink = await openWithCsv(analyticsCsv, '?category=Food&utm_source=newsletter');
+    const catOpen = await eventsOn(catLink.page, 'shared_link_open');
+    const catLoad = await eventsOn(catLink.page, 'guide_load');
+    const catConfig = await catLink.page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e)).find(e => e[0] === 'config')[2]);
+    check('a category link counts as found, in the shared_category view',
+      catOpen.length === 1 && catOpen[0].link_scope === 'category' && catOpen[0].link_outcome === 'found'
+      && catOpen[0].resource_category === 'Food' && catLoad[0].entry_type === 'shared_category'
+      && catLoad[0].view_type === 'shared_category' && (await catLink.page.locator('.card').count()) === 1,
+      JSON.stringify({ catOpen, catLoad }));
+    check('the category stays out of the page location, the UTM stays in',
+      !/category=/.test(catConfig.page_location) && /utm_source=newsletter/.test(catConfig.page_location), catConfig.page_location);
+    await catLink.context.close();
+
+    const bogus = await openWithCsv(analyticsCsv, '?category=NoSuchThing');
+    const bogusOpen = await eventsOn(bogus.page, 'shared_link_open');
+    check('an unknown category lands on the directory, not a phantom category',
+      bogusOpen.length === 1 && bogusOpen[0].link_outcome === 'unknown_category'
+      && !('resource_category' in bogusOpen[0]) && (await bogus.page.locator('.card').count()) === 5
+      && (await bogus.page.locator('[data-share-menu="category"]').count()) === 0, JSON.stringify(bogusOpen));
+    await bogus.context.close();
+
+    const missing = await openWithCsv(analyticsCsv, '?share=moved-away-listing');
+    const missingOpen = await eventsOn(missing.page, 'shared_link_open');
+    check('a missing shared listing counts without sending its key',
+      missingOpen.length === 1 && missingOpen[0].link_scope === 'resource' && missingOpen[0].link_outcome === 'missing'
+      && !JSON.stringify(missingOpen).includes('moved-away'), JSON.stringify(missingOpen));
+    await missing.context.close();
+
+    const searchLink = await openWithCsv(analyticsCsv, '?q=groceries');
+    check('a search link is its own entry type, with the words kept out of the location',
+      (await eventsOn(searchLink.page, 'guide_load'))[0].entry_type === 'search_link'
+      && !/q=|groceries/.test((await searchLink.page.evaluate(() => (window.dataLayer || []).map(e => Array.from(e)).find(e => e[0] === 'config')[2])).page_location));
+    await searchLink.context.close();
   }
 
   await browser.close();
