@@ -372,6 +372,112 @@ function getBasePageUrl() {
   return window.location.origin + window.location.pathname;
 }
 
+// Listings that must never be named in analytics. Their clicks are still
+// counted, under their category and click type, because that total is how
+// staff can see demand for domestic violence help. What stays out is the
+// name, any key or identifier, and the link, since any of those would say
+// which shelter or clinic someone looked at.
+//
+// Detection has to survive the sheet being edited by hand. A category typed
+// as "DV", "Domestic Violance", or "Violencia doméstica" means the same
+// thing as "Domestic Violence", and a legal clinic for survivors may be
+// filed under Legal with the clue only in its English or Spanish name. The
+// check stays narrow on purpose: descriptions aren't scanned, so a general
+// legal aid listing that mentions domestic violence among ten other topics
+// doesn't lose its name in reports.
+function foldPrivateText(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
+// How many single-letter edits turn one short phrase into another. This is
+// only ever used on category cells, which are a few words long.
+function privateEditDistance(a, b) {
+  let previous = Array.from({ length: b.length + 1 }, (unused, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      current[j] = Math.min(
+        previous[j] + 1,
+        current[j - 1] + 1,
+        previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+      );
+    }
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+const PRIVATE_CATEGORY_PHRASES = [
+  'domestic violence', 'domestic abuse', 'intimate partner violence',
+  'violencia domestica', 'violencia de pareja', 'abuso domestico',
+];
+
+function isDomesticViolenceCategory(value) {
+  const folded = foldPrivateText(value);
+  if (!folded) return false;
+  if (/\b(dv|ipv)\b/.test(folded)) return true;
+  if (PRIVATE_CATEGORY_PHRASES.some(phrase => folded.includes(phrase))) return true;
+  // A typo or two shouldn't quietly un-private a shelter. Three edits
+  // covers "Domesic Violense" and still leaves "Domestic Help" and every
+  // real category far away from the phrases above.
+  return ['domestic violence', 'violencia domestica']
+    .some(phrase => privateEditDistance(folded, phrase) <= 3);
+}
+
+const PRIVATE_TRACK_NAME = /\b(dv|ipv)\b|domestic (violence|abuse)|intimate partner violence|violencia (domestica|de pareja)|abuso domestico/;
+
+function isPrivateTrackResource(resource) {
+  if (isDomesticViolenceCategory(normalizeCategory(resource))) return true;
+  return ['name', 'name_es', 'tags', 'tags_es']
+    .some(field => PRIVATE_TRACK_NAME.test(foldPrivateText(getField(resource, field))));
+}
+
+// Searching for a shelter by name would hand Google the very name the click
+// events withhold, and the concept list in analytics.js can't know what the
+// listings are called. The app can, so analytics.js asks it here before any
+// search term is sent.
+//
+// A distinctive word from a private name is enough, including a half-typed
+// one, since the search event fires while someone is still typing. Words
+// half the directory shares ("clinic", "center", "Santa Monica") don't
+// count, so ordinary searches still reach reports with their words intact.
+const PRIVATE_SEARCH_GENERIC = new Set([
+  'a', 'an', 'and', 'at', 'de', 'del', 'el', 'en', 'for', 'in', 'la', 'las',
+  'los', 'of', 'on', 'or', 'the', 'to', 'y', 'angeles', 'ayuda', 'california',
+  'casa', 'center', 'centre', 'centro', 'children', 'clinic', 'clinica',
+  'community', 'county', 'example', 'families', 'family', 'foundation',
+  'help', 'home', 'hotline', 'house', 'institute', 'legal', 'line', 'linea',
+  'men', 'monica', 'organization', 'program', 'programs', 'programa',
+  'project', 'refugio', 'resource', 'resources', 'santa', 'service',
+  'services', 'servicios', 'shelter', 'support', 'west', 'westside',
+  'woman', 'women',
+]);
+
+function isPrivateSearchTerm(term) {
+  const folded = foldPrivateText(term);
+  if (!folded || typeof resources === 'undefined') return false;
+  const typed = folded.split(' ').filter(Boolean);
+  return resources.some(resource => {
+    if (!isPrivateTrackResource(resource)) return false;
+    return ['name', 'name_es'].some(field => {
+      const name = foldPrivateText(getField(resource, field));
+      if (!name) return false;
+      const distinctive = name.split(' ')
+        .filter(word => word.length >= 3 && !PRIVATE_SEARCH_GENERIC.has(word));
+      // A name made only of shared words is caught as a whole phrase.
+      if (!distinctive.length) return folded === name || folded.includes(name);
+      return typed.some(word => distinctive.some(nameWord => word === nameWord
+        || (word.length >= 4 && (nameWord.startsWith(word) || word.startsWith(nameWord)))));
+    });
+  });
+}
+
 function getShareKey(resource) {
   return encodeURIComponent(getField(resource, 'name').trim());
 }
@@ -1199,7 +1305,7 @@ function renderResourceCard(resource, i, query = '') {
   const trackName = getField(resource, 'name');
 
   return `
-    <div class="card" data-track-name="${escapeAttr(trackName)}" data-track-category="${escapeAttr(cat)}">
+    <div class="card" data-track-name="${escapeAttr(trackName)}" data-track-category="${escapeAttr(cat)}"${isPrivateTrackResource(resource) ? ' data-track-private="1"' : ''}>
       <div class="card-header">
         <div class="card-icon icon-${escapeAttr(categoryClass)}">${getCategoryIcon(cat)}</div>
         <div class="card-title-block">
@@ -1452,6 +1558,10 @@ function normalizeCategoryValue(value) {
   if (!cleaned) return 'Other';
   const canonical = CATEGORY_ALIASES[normalizeKey(cleaned)];
   if (canonical) return canonical;
+  // "DV", a Spanish category, or a typo like "Domestic Violance" still lands
+  // in Domestic Violence, so the tile, Quick exit, and the aggregate click
+  // count all agree about which listings are private.
+  if (isDomesticViolenceCategory(cleaned)) return 'Domestic Violence';
   return cleaned;
 }
 
@@ -1755,15 +1865,19 @@ function focusCategoryTile(category) {
   if (tile) tile.focus({ preventScroll: true });
 }
 
-// Quick exit shows only where someone is looking at domestic violence help:
-// the Domestic violence filter, or a shared domestic violence resource.
+// Quick exit shows where someone may be looking at domestic violence help:
+// a shared private listing, or a category view that contains one. It uses
+// the same private-resource rule as analytics, so a DV clinic filed under
+// Legal gets the safety button just like a shelter in the Domestic Violence
+// category. The "All" view doesn't count, or the button would always show.
 function updateQuickExit() {
   const button = document.getElementById('quick-exit');
   if (!button) return;
   const shared = getShareModeResource();
   const onDvPage = shared
-    ? normalizeCategory(shared) === 'Domestic Violence'
-    : !shareResourceKey && activeCategory === 'Domestic Violence';
+    ? isPrivateTrackResource(shared)
+    : !shareResourceKey && activeCategory !== 'All'
+      && resources.some(resource => normalizeCategory(resource) === activeCategory && isPrivateTrackResource(resource));
   button.hidden = !onDvPage;
   document.body.classList.toggle('has-quick-exit', onDvPage);
   updateSafetyTip(onDvPage);
