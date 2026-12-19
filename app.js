@@ -4,8 +4,17 @@
 const REPORT_EMAIL = 'help@communitycorp.org';
 
 // The Resident Services email shown when the sheet cannot load, and in the
-// footer, is counted as a resource_click like any listing's Call button.
-const RESIDENT_SERVICES_TRACK = 'data-track-name="CCSM Resident Services" data-track-category="Resident Services"';
+// footer, is counted as a resource_click like any listing's Call button. It
+// has a real key of its own: people emailing Resident Services because the
+// guide failed them is a signal worth keeping, just not as an "unknown" row.
+const RESIDENT_SERVICES_TRACK = 'data-track-name="CCSM Resident Services" data-track-category="Resident Services" data-track-key="ccsm-resident-services"';
+
+// Website links on cards carry these tags, so a provider can see in their own
+// analytics that the guide sent someone their way. Private listings are
+// never tagged — a shelter's analytics shouldn't learn its visitors came
+// through this guide — and a listing that arrived with its own UTM tags
+// keeps them exactly as they are.
+const OUTGOING_UTM_SOURCE = 'ccsm-redtail-resource-guide';
 
 // Paste the sheet's "Publish to web" CSV link here (File > Share > Publish to web > CSV).
 // Source sheet: owned by mwitham@communitycorp.org (see README, "The Google Sheet").
@@ -567,14 +576,59 @@ function isPrivateSearchTerm(term) {
   });
 }
 
+// Every analytics event goes through the one helper in analytics.js, which
+// stamps the language, the kind of view and staff-versus-public traffic, and
+// refuses anything outside the December 18 plan's schema. These wrappers
+// just keep a missing analytics.js from breaking the guide itself.
+function trackEvent(eventName, params) {
+  if (typeof window.guideTrack === 'function') window.guideTrack(eventName, params);
+}
+
+function setGuideViewType(viewType) {
+  if (typeof window.guideTrack === 'function') window.guideTrack.setViewType(viewType);
+}
+
+function observeGuideCards(signature) {
+  if (typeof window.guideTrack === 'function') window.guideTrack.observeCards(signature);
+}
+
+// The one place a listing becomes analytics parameters. Private listings
+// send their category and nothing that names them, in every event — clicks,
+// shares, prints, expands, impressions and shared-link opens alike.
 function trackResourceEvent(eventName, resource, extra) {
-  if (typeof gtag !== 'function') return;
   const hidden = isPrivateTrackResource(resource);
-  gtag('event', eventName, Object.assign({
+  trackEvent(eventName, Object.assign({
     resource_name: hidden ? '(withheld)' : getField(resource, 'name'),
     resource_key: hidden ? '(withheld)' : getShareKey(resource),
     resource_category: normalizeCategory(resource),
   }, extra || {}));
+}
+
+// Sharing a whole category: copying it, emailing it or printing it. The
+// count is the category's full listing count, since that's what the share
+// actually contains even when a search is narrowing the screen. The guide
+// has no full-list share today, so share_scope is always "category" here.
+function trackGuideShare(shareMethod, listingCount) {
+  if (activeCategory === 'All') return;
+  trackEvent('guide_share', {
+    share_scope: 'category',
+    resource_category: activeCategory,
+    share_method: shareMethod,
+    listing_count: listingCount === undefined
+      ? resources.filter(resource => normalizeCategory(resource) === activeCategory).length
+      : listingCount,
+  });
+}
+
+// Buckets rather than exact positions, because exact position at this
+// traffic is noise dressed as precision, and buckets still expose the bias
+// toward whatever sits near the top.
+function getPositionBucket(index) {
+  const position = index + 1;
+  if (position <= 3) return '1_3';
+  if (position <= 10) return '4_10';
+  if (position <= 24) return '11_24';
+  return '25_plus';
 }
 
 function getSharePageUrl(resource) {
@@ -757,8 +811,21 @@ function isSectionExpanded(resourceName, section) {
 function toggleCardSection(encodedResourceName, section) {
   const resourceName = decodeURIComponent(encodedResourceName);
   const key = getSectionStateKey(resourceName, section);
-  if (expandedSections.has(key)) expandedSections.delete(key);
-  else expandedSections.add(key);
+  const opening = !expandedSections.has(key);
+  if (opening) expandedSections.add(key);
+  else expandedSections.delete(key);
+  // Opening Read more is the strongest interest signal short of a contact
+  // click, so it counts; closing it again doesn't. The button carries the
+  // name as shown, so match the shown name first and the sheet name second.
+  if (opening) {
+    const resource = filtered_cache.find(r => getLocalizedValue(r, 'name') === resourceName)
+      || resources.find(r => getField(r, 'name') === resourceName);
+    if (resource) {
+      trackResourceEvent('resource_expand', resource, {
+        detail_section: section === 'desc' ? 'description' : 'notes',
+      });
+    }
+  }
   renderCards();
   // The button is rebuilt; put focus back on its replacement.
   const again = [...document.querySelectorAll('[data-toggle-section]')]
@@ -824,6 +891,7 @@ async function copyResourceLink(idx) {
 
 async function copyCategoryLink() {
   if (activeCategory === 'All') return;
+  trackGuideShare('copy_link');
 
   const shareUrl = getCategorySharePageUrl(activeCategory);
 
@@ -863,6 +931,9 @@ function copyTextWithSelection(text) {
 
 async function copyCategoryResources() {
   if (activeCategory === 'All') return;
+  // Copying the listings as text and copying the link share the plan's
+  // copy_link value; the schema doesn't tell the two copies apart.
+  trackGuideShare('copy_link');
 
   const text = getCategoryShareText(activeCategory);
 
@@ -891,7 +962,11 @@ async function copyCategoryResources() {
 // the live guide, so it works on paper, in a PDF, or handed across a desk.
 // styles.css shows only that sheet while body has .printing-sheet; a normal
 // Ctrl+P is unaffected.
-const PRINT_QR_SRC = 'flyer/redtail-qr.svg';
+// The print QR is its own file, tagged utm_source=print-sheet so every
+// printed handout is a measurable channel. The flyer QR stays untagged
+// here; flyers get their own source when they're printed, and never a
+// building name.
+const PRINT_QR_SRC = 'flyer/redtail-print-qr.svg';
 const PRINT_LOGO_SRC = 'ccsm_logo_web.png';
 
 // Fetch the QR code ahead of time so it is ready the moment Print is tapped.
@@ -971,6 +1046,9 @@ async function printResources(list, { title, eyebrow, lede = '', single = false 
 }
 
 function printResource(resource) {
+  // Printing is likely how staff and caseworkers actually use this guide,
+  // and it used to send nothing at all.
+  trackResourceEvent('resource_share', resource, { share_method: 'print_pdf' });
   const cat = normalizeCategory(resource);
   printResources([resource], {
     single: true,
@@ -986,6 +1064,7 @@ function printCategory() {
   const list = resources
     .filter(resource => normalizeCategory(resource) === activeCategory)
     .sort((a, b) => getPinRank(b, pins) - getPinRank(a, pins) || compareText(getLocalizedValue(a, 'name'), getLocalizedValue(b, 'name')));
+  trackGuideShare('print_pdf', list.length);
   printResources(list, {
     eyebrow: T[lang].printListEyebrow,
     title: CAT_LABELS[lang][activeCategory] || activeCategory,
@@ -1001,7 +1080,18 @@ window.addEventListener('afterprint', () => {
 document.addEventListener('click', event => {
   const langButton = event.target.closest('[data-lang]');
   if (langButton) {
+    const previous = lang;
     setLang(langButton.dataset.lang);
+    // Only a real switch counts, and the event carries the new language,
+    // since analytics.js reads it after setLang has applied it.
+    if (lang !== previous) trackEvent('language_select', {});
+    closeShareMenus();
+    return;
+  }
+
+  const guideShareEmail = event.target.closest('[data-guide-share-email]');
+  if (guideShareEmail) {
+    trackGuideShare('email');
     closeShareMenus();
     return;
   }
@@ -1306,6 +1396,7 @@ function clearSearch() {
 
 function clearAllFilters() {
   activeCategory = 'All';
+  setGuideViewType('directory');
   visibleResultLimit = INITIAL_RESULT_LIMIT;
   const input = document.getElementById('search');
   if (input) input.value = '';
@@ -1316,6 +1407,7 @@ function clearAllFilters() {
 
 function clearCategory() {
   activeCategory = 'All';
+  setGuideViewType('directory');
   filtersExpanded = true;
   visibleResultLimit = INITIAL_RESULT_LIMIT;
   buildFilters();
@@ -1326,6 +1418,10 @@ function showMoreResults() {
   const firstNew = visibleResultLimit;
   visibleResultLimit += RESULT_LIMIT_INCREMENT;
   renderCards();
+  // result_count is the view's full total, the same meaning it carries on
+  // searches and filter taps. Impressions keep the same view signature, so
+  // cards already seen don't count again just because more appeared below.
+  trackEvent('results_expand', { active_category: activeCategory, result_count: filtered_cache.length });
   // The button is gone after rendering; start keyboard users at the first new card.
   const card = document.querySelectorAll('#grid .card')[firstNew];
   if (card) {
@@ -1372,7 +1468,7 @@ function getCategoryShareMarkup() {
         ${escapeHTML(T[lang].share)} ${escapeHTML(label)}
       </button>
       <div class="share-menu" id="share-menu-category">
-        <a class="share-option" href="${escapeAttr(shareEmailHref)}" target="_blank" rel="noopener">${escapeHTML(T[lang].shareEmail)}</a>
+        <a class="share-option" data-guide-share-email="1" href="${escapeAttr(shareEmailHref)}" target="_blank" rel="noopener">${escapeHTML(T[lang].shareEmail)}</a>
         <button class="share-option" type="button" data-action="copy-category-all">${escapeHTML(T[lang].shareCopyAll)}</button>
         <button class="share-option" type="button" data-action="copy-category">${escapeHTML(T[lang].shareCopyLink)}</button>
         <button class="share-option" type="button" data-action="print-category">${escapeHTML(T[lang].sharePrint)}</button>
@@ -1381,7 +1477,7 @@ function getCategoryShareMarkup() {
   `;
 }
 
-function renderResourceCard(resource, i, query = '') {
+function renderResourceCard(resource, i, query = '', discovery = 'all_listings') {
   const cat = normalizeCategory(resource);
   const name = getLocalizedValue(resource, 'name');
   const desc = getLocalizedValue(resource, 'description');
@@ -1390,7 +1486,8 @@ function renderResourceCard(resource, i, query = '') {
   // A phone cell like "Email hotline via website" has nothing to dial.
   const rawPhone = getField(resource, 'phone');
   const phone = rawPhone.replace(/\D/g, '').length >= 3 ? rawPhone : '';
-  const website = normalizeWebsiteUrl(getField(resource, 'website'));
+  // Only the card's own website button is tagged, not tel, maps, email, print or shared text.
+  const website = tagOutgoingWebsiteUrl(normalizeWebsiteUrl(getField(resource, 'website')), resource);
   const address = getLocalizedValue(resource, 'address');
   const hours = getLocalizedValue(resource, 'hours');
   const mapsUrl = getMapsUrl(address);
@@ -1404,12 +1501,13 @@ function renderResourceCard(resource, i, query = '') {
   const hasLongDesc = desc.length > 190;
   const hasLongNotes = notes.length > 120;
   const encodedName = encodeURIComponent(name);
-  // analytics.js reports clicks under the sheet's own name and category key,
-  // the same in English and Spanish.
+  // analytics.js reports clicks and impressions under the sheet's own name
+  // and category key, the same in English and Spanish, along with how the
+  // card was found and which position bucket it sat in when it rendered.
   const trackName = getField(resource, 'name');
 
   return `
-    <div class="card" data-track-name="${escapeAttr(trackName)}" data-track-category="${escapeAttr(cat)}" data-track-key="${escapeAttr(getShareKey(resource))}"${isPrivateTrackResource(resource) ? ' data-track-private="1"' : ''}>
+    <div class="card" data-track-name="${escapeAttr(trackName)}" data-track-category="${escapeAttr(cat)}" data-track-key="${escapeAttr(getShareKey(resource))}" data-track-discovery="${escapeAttr(discovery)}" data-track-position="${getPositionBucket(i)}"${isPrivateTrackResource(resource) ? ' data-track-private="1"' : ''}>
       <div class="card-header">
         <div class="card-icon icon-${escapeAttr(categoryClass)}">${getCategoryIcon(cat)}</div>
         <div class="card-title-block">
@@ -1462,6 +1560,11 @@ function renderSharePage() {
 
   document.body.classList.add('share-mode');
   filtered_cache = resource ? [resource] : [];
+  if (grid) {
+    grid.setAttribute('data-result-count', String(filtered_cache.length));
+    grid.setAttribute('data-active-category', 'All');
+    grid.setAttribute('data-discovery-method', 'shared_link');
+  }
   if (resultsInfo) resultsInfo.textContent = '';
   if (resultsContext) resultsContext.innerHTML = '';
 
@@ -1474,6 +1577,13 @@ function renderSharePage() {
       <p>${escapeHTML(T[lang].shareMissingBody)}</p>
       <button class="empty-action" type="button" data-action="back-to-directory">${escapeHTML(T[lang].searchDirectory)}</button>
     </div>`);
+    // A shared link that no longer resolves is a broken hand-off worth
+    // counting. The key itself stays out, since a missing private listing's
+    // key would still name it.
+    if (!sharedOpenTracked) {
+      sharedOpenTracked = true;
+      trackEvent('shared_link_open', { link_scope: 'resource', link_outcome: 'missing' });
+    }
     return true;
   }
 
@@ -1493,11 +1603,12 @@ function renderSharePage() {
         </div>
       </div>
     </div>
-    ${renderResourceCard(resource, 0)}
+    ${renderResourceCard(resource, 0, '', 'shared_link')}
   `);
+  observeGuideCards(`shared|${shareResourceKey}`);
   if (!sharedOpenTracked) {
     sharedOpenTracked = true;
-    trackResourceEvent('shared_link_open', resource);
+    trackResourceEvent('shared_link_open', resource, { link_scope: 'resource', link_outcome: 'found' });
   }
   return true;
 }
@@ -1512,6 +1623,7 @@ function updateStatusNotice(show = false) {
 
 function renderLoadError() {
   hasLoadError = true;
+  setGuideViewType('load_error');
   resources = [];
   filtered_cache = [];
   activeCategory = 'All';
@@ -1520,6 +1632,12 @@ function renderLoadError() {
   setText('results-info', '');
   setHTML('results-context', '');
   setHTML('filters', '');
+  const grid = document.getElementById('grid');
+  if (grid) {
+    grid.setAttribute('data-result-count', '0');
+    grid.setAttribute('data-active-category', 'All');
+    grid.removeAttribute('data-discovery-method');
+  }
   updateSearchClearButton();
   updateStatusNotice(true);
 
@@ -1532,27 +1650,97 @@ function renderLoadError() {
   </div>`);
 }
 
+// A ?category= link has to name a category the sheet actually has. A typo
+// used to render a phantom category with a Share menu that copied an empty
+// list; now it lands on the full directory and counts as an unknown
+// category, without sending the typed value anywhere. Aliases still work,
+// so ?category=food opens Food.
+let sharedCategoryResolved = false;
+
+function resolveSharedCategory() {
+  if (sharedCategoryResolved || !sharedCategoryKey || shareResourceKey) return;
+  sharedCategoryResolved = true;
+  const wanted = normalizeCategoryValue(sharedCategoryKey);
+  if (resources.some(resource => normalizeCategory(resource) === wanted)) {
+    activeCategory = wanted;
+    trackEvent('shared_link_open', { link_scope: 'category', link_outcome: 'found', resource_category: wanted });
+  } else {
+    trackEvent('shared_link_open', { link_scope: 'category', link_outcome: 'unknown_category' });
+    activeCategory = 'All';
+    setGuideViewType('directory');
+  }
+}
+
+// Coarse connection quality, when the browser offers it: slow, medium, fast
+// or unknown, never anything that could fingerprint a device. Safari doesn't
+// expose navigator.connection, so plenty of honest "unknown" is expected.
+function getConnectionBucket() {
+  const type = navigator.connection && navigator.connection.effectiveType;
+  if (type === 'slow-2g' || type === '2g') return 'slow';
+  if (type === '3g') return 'medium';
+  if (type === '4g') return 'fast';
+  return 'unknown';
+}
+
+// One guide_load per page load, whether the sheet arrived or not, so a
+// broken directory stops looking identical to a quiet Tuesday. An explicit
+// Try again doesn't send a second one; the plan counts page loads, and the
+// failure that mattered is already recorded.
+let guideLoadTracked = false;
+
+function trackGuideLoad(startedAt, loadStatus, errorType) {
+  if (guideLoadTracked) return;
+  guideLoadTracked = true;
+  trackEvent('guide_load', {
+    load_status: loadStatus,
+    error_type: errorType,
+    listing_count: loadStatus === 'failure' ? 0 : resources.length,
+    load_ms: Math.round(performance.now() - startedAt),
+    connection_bucket: getConnectionBucket(),
+    entry_type: shareResourceKey ? 'shared_resource'
+      : sharedCategoryKey ? 'shared_category'
+      : initialSearchQuery ? 'search_link'
+      : 'directory',
+  });
+}
+
 async function loadData() {
+  const startedAt = performance.now();
   if (!SHEET_URL) {
     renderLoadError();
+    trackGuideLoad(startedAt, 'failure', 'network');
     return;
   }
   hasLoadError = false;
   updateStatusNotice(false);
   showLoading();
+  // Named as the load goes, so the failure event says what actually broke:
+  // the network, an HTTP answer, a sheet past the size cliff, an empty
+  // sheet, or a parse that threw.
+  let errorType = 'network';
   try {
     const res = await fetch(SHEET_URL);
-    if (!res.ok) throw new Error(`Sheet request failed: ${res.status}`);
+    if (!res.ok) { errorType = 'http'; throw new Error(`Sheet request failed: ${res.status}`); }
     const csv = await res.text();
-    if (csv.length > MAX_CSV_BYTES) throw new Error('Sheet response is too large');
+    if (csv.length > MAX_CSV_BYTES) { errorType = 'too_large'; throw new Error('Sheet response is too large'); }
+    errorType = 'parse';
     resources = parseCSV(csv);
-    if (!resources.length) throw new Error('No resources found in sheet');
+    if (!resources.length) { errorType = 'empty'; throw new Error('No resources found in sheet'); }
     hasLoadError = false;
     updateStatusNotice(false);
+    // A retry that succeeds leaves the load_error view behind.
+    setGuideViewType(shareResourceKey ? 'shared_resource' : sharedCategoryKey ? 'shared_category' : 'directory');
+    resolveSharedCategory();
     buildFilters(); renderCards();
     updateOfflineNotice();
+    // Offline with a sheet in hand means the service worker served its saved
+    // copy. Its other fallback — a very slow connection timing out while
+    // technically online — looks exactly like a fresh answer from here, so
+    // that case counts as success rather than guessing.
+    trackGuideLoad(startedAt, navigator.onLine ? 'success' : 'offline_saved', 'none');
   } catch (e) {
     renderLoadError();
+    trackGuideLoad(startedAt, 'failure', errorType);
   }
 }
 
@@ -1773,8 +1961,11 @@ const searchTextCache = new WeakMap();
 function getSearchText(resource) {
   if (!searchTextCache.has(resource)) {
     const cat = normalizeCategory(resource);
+    // Phone and hours belong here too: "211" has to find the listing whose
+    // phone is 211, and "Sunday" has to find Sunday hours.
     searchTextCache.set(resource, foldText([
       'name', 'name_es', 'description', 'description_es', 'notes', 'notes_es', 'tags', 'tags_es', 'address', 'address_es',
+      'phone', 'hours', 'hours_es',
     ].map(key => getField(resource, key)).concat(CAT_LABELS.en[cat] || cat, CAT_LABELS.es[cat] || '').join(' \n ')));
   }
   return searchTextCache.get(resource);
@@ -1832,7 +2023,29 @@ function getSearchScore(resource, search) {
   // ...and the support area those words point to.
   if (categories.has(cat)) score += 30;
 
+  // A search that is just a number is usually the number itself. An exact
+  // phone match wins outright, so "211" puts the 211 listing first instead
+  // of every number that happens to contain those digits.
+  if (/^[\d\s().+-]+$/.test(phrase)) {
+    const wanted = phrase.replace(/\D/g, '');
+    const phone = getField(resource, 'phone').replace(/\D/g, '');
+    if (wanted.length >= 3 && phone) {
+      if (phone === wanted) score += 100;
+      else if (phone.includes(wanted)) score += 25;
+    }
+  }
+
   return score;
+}
+
+// The support area a search points to, from the same SEARCH_CONCEPTS mapping
+// the search itself uses, for analytics.js. One category is the topic,
+// several is "multiple", none is "unmatched" — and unmatched with no
+// results is the purest unmet-need list in the system.
+function getSearchTopic(term) {
+  const categories = [...parseSearchQuery(term).categories];
+  if (categories.length === 1) return categories[0];
+  return categories.length ? 'multiple' : 'unmatched';
 }
 
 function getCategoryPins(category) {
@@ -1905,6 +2118,27 @@ function normalizeWebsiteUrl(url) {
   return `https://${trimmed}`;
 }
 
+// Tags a card's website button so the provider can see the guide sent the
+// visit. Private listings are never tagged, a listing that already carries
+// any utm_ tag keeps its address exactly as it arrived, and existing query
+// strings and fragments ride along untouched. Only http and https website
+// links come through here; tel, mailto and maps links never do.
+function tagOutgoingWebsiteUrl(url, resource) {
+  if (!url || isPrivateTrackResource(resource)) return url;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (error) {
+    return url;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return url;
+  if ([...parsed.searchParams.keys()].some(key => key.toLowerCase().startsWith('utm_'))) return url;
+  parsed.searchParams.set('utm_source', OUTGOING_UTM_SOURCE);
+  parsed.searchParams.set('utm_medium', 'referral');
+  parsed.searchParams.set('utm_campaign', 'always-on');
+  return parsed.toString();
+}
+
 function toBoldUnicode(value) {
   const boldMap = {
     A:'𝗔', B:'𝗕', C:'𝗖', D:'𝗗', E:'𝗘', F:'𝗙', G:'𝗚', H:'𝗛', I:'𝗜', J:'𝗝',
@@ -1955,13 +2189,25 @@ function setCategory(cat) {
   if (compact && cat === activeCategory && cat !== 'All' && !filtersExpanded) {
     filtersExpanded = true; buildFilters(); focusCategoryTile(cat); return;
   }
+  const tapped = cat;
   // Tapping the selected tile again clears the filter.
   if (cat === activeCategory) cat = 'All';
   const previous = activeCategory;
   activeCategory = cat;
+  // Choosing a category by hand is normal browsing again, even for someone
+  // who arrived on a shared category link.
+  setGuideViewType('directory');
   filtersExpanded = cat === 'All';
   visibleResultLimit = INITIAL_RESULT_LIMIT;
   buildFilters(); renderCards();
+  // Reported here rather than from a click listener, because only the
+  // finished render knows how many listings the tap produced. Reopening the
+  // collapsed tile grid on a phone isn't a selection and doesn't count.
+  trackEvent('filter_select', {
+    filter_name: CAT_LABELS.en[tapped] || tapped,
+    filter_group: 'category',
+    result_count: filtered_cache.length,
+  });
   // The tiles were rebuilt, so put focus back on the one that was used.
   focusCategoryTile(cat === 'All' ? previous : cat);
   if (cat !== 'All') scrollToResults();
@@ -2006,6 +2252,13 @@ function updateSafetyTip(show) {
 }
 
 function renderCards() {
+  // An outage stays an outage. One keystroke after a failed load used to
+  // replace the outage panel and its Try again button with "No resources
+  // found", which blames the search for a broken sheet.
+  if (hasLoadError) {
+    renderLoadError();
+    return;
+  }
   updateQuickExit();
   if (shareResourceKey) {
     updateSearchClearButton();
@@ -2015,7 +2268,13 @@ function renderCards() {
 
   const rawQuery = getSearchQuery();
   const query = rawQuery.toLowerCase();
-  const search = query ? parseSearchQuery(rawQuery) : null;
+  const parsed = query ? parseSearchQuery(rawQuery) : null;
+  // "I need help" is all filler words, and a help directory answering it
+  // with "No resources found" is the worst answer it has. A search with no
+  // meaningful tokens shows the full list for the active category instead,
+  // pinned listings first, while the words stay on screen so the visitor
+  // can see and clear what they typed.
+  const search = parsed && parsed.tokens.length ? parsed : null;
   const pinned = search ? search.pinned : getCategoryPins(activeCategory);
   const scores = new Map();
 
@@ -2035,8 +2294,15 @@ function renderCards() {
   });
 
   filtered_cache = filtered;
-  // analytics.js reads this to count searches that found nothing.
-  document.getElementById('grid')?.setAttribute('data-result-count', String(filtered.length));
+  const discovery = rawQuery ? 'search' : activeCategory !== 'All' ? 'category' : 'all_listings';
+  // analytics.js reads these to report a search as it stands, and to give
+  // the Resident Services fallback the current view's discovery method.
+  const grid = document.getElementById('grid');
+  if (grid) {
+    grid.setAttribute('data-result-count', String(filtered.length));
+    grid.setAttribute('data-active-category', activeCategory);
+    grid.setAttribute('data-discovery-method', discovery);
+  }
   updateJumpLabel(rawQuery, filtered.length);
   setText('results-info', query
     ? `${T[lang].resultsFor(filtered.length, rawQuery)}${filtered.length ? ` · ${T[lang].bestMatches}` : ''}`
@@ -2063,6 +2329,7 @@ function renderCards() {
       <p>${escapeHTML(T[lang].noResultsSub)}</p>
       <div class="empty-actions">${resetButtons}</div>
     </div>`);
+    observeGuideCards(`${activeCategory}|${foldText(rawQuery).trim().replace(/\s+/g, ' ')}`);
     return;
   }
 
@@ -2073,7 +2340,11 @@ function renderCards() {
     ? `<div class="load-more-wrap"><button class="load-more-btn" type="button" data-action="show-more">${escapeHTML(T[lang].showMoreResults(Math.min(remaining, RESULT_LIMIT_INCREMENT)))}</button></div>`
     : '';
   const highlightTerms = getHighlightTerms(rawQuery);
-  updateGridMarkup(visible.map((r, i) => renderResourceCard(r, i, highlightTerms)).join('') + moreMarkup);
+  updateGridMarkup(visible.map((r, i) => renderResourceCard(r, i, highlightTerms, discovery)).join('') + moreMarkup);
+  // The view signature is the category plus the search words. Show more,
+  // Read more and language switches keep it, so cards already counted as
+  // impressions don't count again; a real search or category change doesn't.
+  observeGuideCards(`${activeCategory}|${foldText(rawQuery).trim().replace(/\s+/g, ' ')}`);
 }
 
 function showLoading() {
