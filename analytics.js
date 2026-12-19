@@ -78,13 +78,14 @@ gtag('config', 'G-S3BPY8ZED8', {
     // as 'unknown', so every resource_click in GA4 points at a named source.
     if (!name) return null;
     // Domestic violence listings (and any listing marked private by app.js)
-    // are counted under their category and click type only. Red Tail has no
-    // resource key to withhold, but the name and link would each say which
-    // shelter or clinic someone looked at, so neither is sent. The category
-    // total stays, since that is how staff can see demand for this help.
+    // are counted under their category only: no name, key or link, since any
+    // of those would name the shelter or clinic. The category total stays,
+    // since that is how staff can see demand for this help.
     var hidden = source && source.hasAttribute('data-track-private');
+    var key = (source && source.getAttribute('data-track-key')) || UNKNOWN;
     return {
       resource_name: hidden ? WITHHELD : name,
+      resource_key: hidden ? WITHHELD : key,
       resource_category: category || UNKNOWN,
       click_type: getClickType(link),
       link_url: hidden ? WITHHELD : (link.href || link.getAttribute('href') || UNKNOWN)
