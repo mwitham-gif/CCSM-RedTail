@@ -1,0 +1,6 @@
+name,name_es,category,description,description_es,address,phone,website,hours,notes,notes_es,slug
+MODE – Senior & Disability Transportation,,Seniors,Rides for seniors.,,Online,(310) 555-0140,https://example.org/mode,Mon–Fri 8am–5pm,,,mode
+Example Pantry One,,Food,First pantry.,,1 Example St,(310) 555-0141,https://example.org/p1,Mon 9am–12pm,,,pantry
+Example Pantry Two,,Food,Second pantry claims the same key.,,2 Example St,(310) 555-0142,https://example.org/p2,Tue 9am–12pm,,,pantry
+Example Clinic,,Medical,Has an unsafe key.,,3 Example St,(310) 555-0143,https://example.org/c,Wed 9am–12pm,,,Bad Key!/../
+Example Library,,Education,No key in the sheet.,,4 Example St,(310) 555-0144,https://example.org/l,Thu 9am–12pm,,,
